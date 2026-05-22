@@ -15,6 +15,7 @@ import time
 
 from src.utils.state_definition import AgentState
 from src.tools.mcp_client import get_mcp_tools
+from src.agents.collected_analysis import render_technical_analysis
 from src.utils.logging_config import setup_logger, ERROR_ICON, SUCCESS_ICON, WAIT_ICON
 from src.utils.execution_logger import get_execution_logger
 from dotenv import load_dotenv
@@ -64,6 +65,25 @@ async def technical_agent(state: AgentState) -> AgentState:
 
     # 记录 Agent开始时间，用于计算执行时长
     agent_start_time = time.time()
+
+    if current_data.get("data_collection"):
+        final_output = render_technical_analysis(current_data)
+        current_data["technical_analysis"] = final_output
+        if not current_data.get("data_quality", {}).get("kline_data_available"):
+            current_data["technical_analysis_error"] = "Historical K-line data is unavailable."
+        current_metadata["technical_agent_executed"] = True
+        current_metadata["technical_agent_timestamp"] = str(time.time())
+        total_execution_time = time.time() - agent_start_time
+        execution_logger.log_agent_complete(agent_name, {
+            "technical_analysis_length": len(final_output),
+            "data_collection_mode": True,
+            "total_execution_time": total_execution_time,
+        }, total_execution_time, True)
+        return {
+            "data": current_data,
+            "messages": current_messages + [{"role": "assistant", "content": "技术分析已基于采集数据完成"}],
+            "metadata": current_metadata
+        }
 
     try:
         # 使用API调用

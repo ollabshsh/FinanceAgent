@@ -1,4 +1,5 @@
 # Main MCP server file
+import atexit
 import logging
 from datetime import datetime
 
@@ -7,7 +8,7 @@ from mcp.server.fastmcp import FastMCP
 # Import the interface and the concrete implementation
 from src.data_source_interface import FinancialDataSource
 from src.baostock_data_source import BaostockDataSource
-from src.utils import setup_logging
+from src.utils import close_baostock_session, initialize_baostock_session, setup_logging
 
 # 导入各模块工具的注册函数
 from src.tools.stock_market import register_stock_market_tools
@@ -58,9 +59,24 @@ register_date_utils_tools(app, active_data_source)
 register_analysis_tools(app, active_data_source)
 register_news_crawler_tools(app, active_data_source)
 
+
+def run_baostock_health_check():
+    """Run a lightweight startup query so data-source failures are explicit."""
+    try:
+        df = active_data_source.get_stock_basic_info("sh.600519")
+        logger.info(
+            f"Baostock startup health check passed with {len(df)} row(s).")
+    except Exception as e:
+        logger.error(
+            f"Baostock startup health check failed: {e}", exc_info=True)
+
+
 # --- Main Execution Block ---
 if __name__ == "__main__":
     logger.info(
         f"Starting A-Share MCP Server via stdio... Today is {current_date}")
+    initialize_baostock_session()
+    run_baostock_health_check()
+    atexit.register(close_baostock_session)
     # Run the server using stdio transport, suitable for MCP Hosts like Claude Desktop
     app.run(transport='stdio')

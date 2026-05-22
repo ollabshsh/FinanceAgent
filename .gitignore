@@ -11,6 +11,7 @@ venv/
 
 Financial-MCP-Agent/logs/
 Financial-MCP-Agent/reports/
+Financial-MCP-Agent/reports/**/.md
 Financial-MCP-Agent/**/__pycache__/
 a-share-mcp-is-just-i-need/**/__pycache__/
 

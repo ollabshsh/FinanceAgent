@@ -11,6 +11,11 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 import re
 
 from src.utils.state_definition import AgentState
+from src.agents.collected_analysis import (
+    build_complete_collected_report,
+    build_incomplete_report,
+    validate_report_content,
+)
 from src.utils.logging_config import setup_logger, ERROR_ICON, SUCCESS_ICON, WAIT_ICON
 from src.utils.execution_logger import get_execution_logger
 from dotenv import load_dotenv
@@ -168,6 +173,94 @@ def get_model_choice():
     return model_choice
 
 
+def _sanitize_filename_part(value: str, fallback: str) -> str:
+    safe_value = str(value or "").replace(" ", "_").replace("分析", "").strip()
+    safe_value = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", safe_value)
+    safe_value = safe_value.strip(" ._")
+    return safe_value or fallback
+
+
+def _build_report_path(company_name: str, stock_code: str, user_query: str, prefix: str = "report") -> str:
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+
+    if stock_code == "Unknown Stock" or stock_code == "Extracted from analysis":
+        query_based_name = _sanitize_filename_part(user_query, "financial_analysis")
+        safe_file_prefix = f"{prefix}_{query_based_name}"
+    else:
+        safe_company_name = _sanitize_filename_part(company_name, "company")
+        if safe_company_name in ("Unknown_Company", "Extracted_from_analysis"):
+            safe_company_name = _sanitize_filename_part(user_query, "company")
+        clean_stock_code = _sanitize_filename_part(stock_code.replace("sh.", "").replace("sz.", ""), "stock")
+        safe_file_prefix = f"{prefix}_{safe_company_name}_{clean_stock_code}"
+
+    report_filename = f"{safe_file_prefix}_{timestamp}.md"
+    reports_dir = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))), "reports")
+    os.makedirs(reports_dir, exist_ok=True)
+    return os.path.join(reports_dir, report_filename)
+
+
+def _save_report(report: str, company_name: str, stock_code: str, user_query: str, prefix: str = "report") -> str:
+    report_path = _build_report_path(company_name, stock_code, user_query, prefix)
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write(report)
+    return report_path
+
+
+def _remove_unsupported_lines(report: str) -> str:
+    """Remove unsupported claims that the final validator rejects."""
+    unsupported_line_patterns = [
+        r"目标价",
+        r"目标价格",
+        r"年化",
+        r"强烈推荐",
+        r"买入评级",
+        r"卖出评级",
+        r"买入建议",
+        r"卖出建议",
+        r"仓位",
+        r"\bMACD\b",
+        r"\bRSI\b",
+        r"\bKDJ\b",
+        r"\bBOLL\b",
+        r"国债收益率",
+        r"沪深300股息率",
+        r"历史PE分位",
+        r"行业估值均值[^\n：:]*[0-9]",
+    ]
+    cleaned_lines = []
+    for line in report.splitlines():
+        if any(re.search(pattern, line, flags=re.IGNORECASE) for pattern in unsupported_line_patterns):
+            continue
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip()
+
+
+def _normalize_source_phrasing(report: str) -> str:
+    replacements = {
+        "未引入外部数据库、实时行情或模型推演": "未引入除本次 MCP/Baostock 采集结果之外的额外数据源或模型推演",
+        "未引入外部数据库或实时行情": "未引入除本次 MCP/Baostock 采集结果之外的额外数据源或实时行情",
+        "未引入外部数据库": "未引入除本次 MCP/Baostock 采集结果之外的额外数据源",
+        "近一个月持续下行趋势": "最近 8 个交易日走弱",
+        "近一个月持续下行": "最近 8 个交易日走弱",
+        "短期支撑位承压迹象显现": "近期低点继续下移",
+        "短期支撑位承压": "近期低点继续下移",
+        "支撑位承压迹象显现": "近期低点继续下移",
+        "支撑位承压": "近期低点继续下移",
+        "无公开信息显示近期发生重大经营变动、监管处罚、管理层更迭、产能事故或消费政策突变等可能冲击估值逻辑的事件": "本次未基于新闻正文验证到重大经营变动、监管处罚、管理层更迭、产能事故或消费政策突变等事件线索",
+        "无公开信息显示近期发生重大经营变动": "本次未基于新闻正文验证到重大经营变动线索",
+    }
+    normalized = report
+    for old, new in replacements.items():
+        normalized = normalized.replace(old, new)
+    normalized = re.sub(
+        r"无公开信息显示近期发生重大([^；。\n]*)",
+        r"本次未基于新闻正文验证到重大\1线索",
+        normalized,
+    )
+    return normalized
+
+
 async def summary_agent(state: AgentState) -> Dict[str, Any]:
     """
     整合基本面、技术面和估值分析的结果
@@ -235,6 +328,34 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         current_time_info = current_data.get("current_time_info", "未知时间")
         current_date = current_data.get("current_date", "未知日期")
 
+        analysis_blockers = current_data.get("analysis_blockers", {})
+        if analysis_blockers.get("block_investment_advice"):
+            final_report = build_incomplete_report(current_data)
+            validation = validate_report_content(final_report)
+            report_path = _save_report(final_report, company_name, stock_code, user_query)
+
+            current_data["final_report"] = final_report
+            current_data["report_path"] = report_path
+            current_data["summary_report_validation"] = validation
+            current_data["summary_report_mode"] = "deterministic_incomplete"
+
+            total_execution_time = time.time() - agent_start_time
+            execution_logger.log_agent_complete(agent_name, {
+                "final_report_length": len(final_report),
+                "report_path": report_path,
+                "report_preview": final_report,
+                "llm_execution_time": 0,
+                "total_execution_time": total_execution_time,
+                "analysis_blockers": analysis_blockers,
+                "data_quality": current_data.get("data_quality", {}),
+                "report_mode": "deterministic_incomplete",
+                "validation": validation,
+            }, total_execution_time, True)
+
+            logger.info(
+                f"{SUCCESS_ICON} SummaryAgent: Incomplete report saved to {report_path}")
+            return {"data": current_data, "messages": messages}
+
         # 准备汇总的系统提示词
         system_prompt = f"""
         你是一个专业金融分析师，负责创建全面、深入的股票分析报告。
@@ -256,13 +377,14 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
 
         请创建一份结构清晰、内容连贯的报告，整合所有四种分析的见解。
         即使某些分析数据不完整或缺失，也请基于可用信息提供最佳的综合分析。
+        只能使用下方输入中明确提供的数据，不得补充外部宏观指标、行业均值、历史分位或未计算的技术指标。
 
         **严格遵循以下报告格式和结构：**
         
         # [公司名称]([股票代码]) 综合分析报告
         
         ## 执行摘要
-        [提供简明扼要的总体分析和投资建议，包括风险等级和预期回报]
+        [提供简明扼要的总体分析、数据限制和风险提示，不输出收益预测]
         
         ## 公司概况
         [简要介绍公司的业务、行业地位、主要产品或服务]
@@ -271,13 +393,13 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         [详细分析公司财务状况、盈利能力、成长性、资产负债情况等]
         
         ## 技术分析
-        [详细分析价格趋势、技术指标、支撑位和阻力位、交易量等]
+        [基于已提供的最新 K 线摘要和成交数据描述趋势；必须使用技术分析输入中标明的“最新可用交易日”和“最近 N 条 K 线记录”，不要写“近一个月”，不要把表格开头日期当成最新日期；不要编造未计算的技术指标、支撑位或阻力位]
         
         ## 估值分析
-        [详细分析估值指标、与行业平均水平比较、历史估值水平、股息收益率等]
+        [只分析已提供或已派生的估值指标；缺失的 PB、PS、行业估值均值和历史分位只能说明不可得]
         
         ## 新闻分析
-        [详细分析市场情绪、重要新闻事件、媒体报道、分析师评级变化等对股价的影响]
+        [只基于新闻可用性和风险线索做概括；如果新闻正文未提供，只能写“本次未基于新闻正文验证到重大事件线索”，不得断言“无公开信息显示”某类事件；不要展开第三方评级、目标价或价格预测]
         
         ## 综合评估
         [分析不同分析方法之间的一致点和分歧点，提供更全面的投资视角]
@@ -286,10 +408,10 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         [详细分析潜在的风险因素，包括市场风险、行业风险、公司特定风险等]
         
         ## 投资建议
-        [提供明确的投资建议，包括目标价格、投资时间范围、适合的投资者类型等]
+        [直接回应原始问题，说明是否值得纳入观察或审慎考虑；不输出价格预测、收益预测、交易评级或具体配置比例]
         
         ## 附录：数据来源与限制
-        [说明数据来源，以及分析过程中遇到的任何数据限制或缺失]
+        [明确说明数据来源是本次 MCP/Baostock 串行采集结果与确定性派生计算；不要写“未引入外部数据库”，应写“未引入除本次 MCP/Baostock 采集结果之外的额外数据源”]
 
         输出必须是有效的Markdown格式，使用适当的标题、项目符号和格式。
         不要包含任何代码块标记，如```markdown或```，直接输出纯Markdown内容。
@@ -302,6 +424,12 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         - 基于这个实际时间来判断所有数据的时效性
         - 避免使用模糊的时间概念，要基于实际当前时间进行判断
         - 严格按照上述格式和结构生成报告，确保每个章节都有实质性内容
+        - 必须直接回答用户问题“是否值得投资”，但只能给出审慎的分析结论，不能给出目标价、收益预测、交易评级或具体配置比例
+        - 禁止提及或使用：国债收益率、沪深300股息率、历史PE分位、行业估值均值数值、MACD、RSI、KDJ、BOLL
+        - 技术分析必须以 TECHNICAL ANALYSIS 中的 K 线数据范围、最新可用交易日和最近 N 条记录为准，不得声称技术数据只到较早的截断行，不得把最近 8 个交易日表述成近一个月
+        - 未计算支撑位或阻力位时，不得写支撑位、阻力位或承压；只能描述价格、低点、高点、成交量和换手率的事实变化
+        - 新闻正文未提供时，不得断言没有公开事件；只能写本次未基于新闻正文验证到相关重大事件线索
+        - 数据来源表述必须承认本次使用了 MCP/Baostock 采集结果，不得写“未引入外部数据库”
         
         如果某些分析数据不完整或有错误，请在报告中明确说明，并尽可能基于可用信息提供有价值的分析。
         """
@@ -328,7 +456,10 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         {". ".join(errors) if errors else ""}
         
         IMPORTANT: Your output MUST be in valid Markdown format with proper headings, bullet points, 
-        and formatting. Include a clear recommendation section at the end.
+        and formatting. Do not include target prices, return forecasts, trading ratings, or position sizing.
+        Do not mention government bond yield, CSI 300 dividend yield, historical PE percentile, numeric industry valuation averages, MACD, RSI, KDJ, or BOLL.
+        Do not write support/resistance levels unless they are explicitly calculated in the input. Do not describe the latest 8 trading days as one month. If news article text is not provided, say only that this run did not verify major event clues from news text.
+        In the appendix, say the report is based on this run's MCP/Baostock collection and derived calculations; do not say no external database was used.
         
         DO NOT include any code block markers like ```markdown or ``` in your output.
         Just write pure Markdown content directly.
@@ -430,50 +561,35 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         # 移除任何可能出现的markdown代码块标记
         final_report = final_report.replace(
             "```markdown", "").replace("```", "").strip()
+        final_report = _normalize_source_phrasing(final_report)
         
         # 使用正则表达式截断"分析基准时间"那一行之后的内容
         final_report = truncate_report_at_baseline_time(final_report, current_time_info)
+
+        validation = validate_report_content(final_report)
+        if not validation["passed"]:
+            logger.warning(
+                "SummaryAgent: LLM report validation failed: %s",
+                validation["violations"],
+            )
+            cleaned_report = _remove_unsupported_lines(final_report)
+            cleaned_validation = validate_report_content(cleaned_report)
+            if cleaned_validation["passed"]:
+                final_report = cleaned_report
+                validation = cleaned_validation
+                current_data["summary_report_mode"] = "llm_summary_sanitized"
+                logger.info("SummaryAgent: Removed unsupported LLM lines and kept sanitized report.")
+            elif current_data.get("data_collection"):
+                final_report = build_complete_collected_report(current_data)
+                current_data["summary_report_mode"] = "deterministic_validation_fallback"
+                validation = validate_report_content(final_report)
+            current_data["summary_report_validation"] = validation
 
         logger.info(
             f"{SUCCESS_ICON} SummaryAgent: Final report generated for {company_name} ({stock_code}).")
         logger.debug(f"Final report preview: {final_report[:300]}...")
 
-        # 将报告保存到Markdown文件
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-
-        # 处理公司名称和股票代码，确保文件名有意义
-        if stock_code == "Unknown Stock" or stock_code == "Extracted from analysis":
-            # 从用户查询中提取更有意义的名称
-            query_based_name = user_query.replace(
-                " ", "_").replace("分析", "").strip()
-            if not query_based_name:
-                query_based_name = "financial_analysis"
-            safe_file_prefix = f"report_{query_based_name}"
-        else:
-            # 正常情况下使用公司名称和股票代码
-            safe_company_name = company_name.replace(" ", "_").replace(".", "")
-            if safe_company_name == "Unknown_Company" or safe_company_name == "Extracted_from_analysis":
-                safe_company_name = user_query.replace(
-                    " ", "_").replace("分析", "").strip()
-                if not safe_company_name:
-                    safe_company_name = "company"
-
-            # 清理股票代码（移除可能的前缀）
-            clean_stock_code = stock_code.replace("sh.", "").replace("sz.", "")
-            safe_file_prefix = f"report_{safe_company_name}_{clean_stock_code}"
-
-        report_filename = f"{safe_file_prefix}_{timestamp}.md"
-
-        # 确保reports目录存在
-        reports_dir = os.path.join(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__)))), "reports")
-        os.makedirs(reports_dir, exist_ok=True)
-
-        report_path = os.path.join(reports_dir, report_filename)
-
-        # 将报告写入文件
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(final_report)
+        report_path = _save_report(final_report, company_name, stock_code, user_query)
 
         logger.info(
             f"{SUCCESS_ICON} SummaryAgent: Report saved to {report_path}")
@@ -481,6 +597,8 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         # 返回更新后的状态，包含最终报告
         current_data["final_report"] = final_report
         current_data["report_path"] = report_path
+        current_data["summary_report_mode"] = current_data.get("summary_report_mode", "llm_summary")
+        current_data["summary_report_validation"] = validation
 
         # 记录 Agent执行成功
         total_execution_time = time.time() - agent_start_time
@@ -489,7 +607,9 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
             "report_path": report_path,
             "report_preview": final_report,
             "llm_execution_time": llm_execution_time,
-            "total_execution_time": total_execution_time
+            "total_execution_time": total_execution_time,
+            "report_mode": current_data.get("summary_report_mode"),
+            "validation": validation,
         }, total_execution_time, True)
 
         return {"data": current_data, "messages": messages}
@@ -516,42 +636,7 @@ async def summary_agent(state: AgentState) -> Dict[str, Any]:
         """
         current_data["final_report"] = error_report
 
-        # 也将错误报告保存到文件
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-
-        # 处理公司名称和股票代码，确保文件名有意义
-        if stock_code == "Unknown Stock" or stock_code == "Extracted from analysis":
-            # 从用户查询中提取更有意义的名称
-            query_based_name = user_query.replace(
-                " ", "_").replace("分析", "").strip()
-            if not query_based_name:
-                query_based_name = "financial_analysis"
-            safe_file_prefix = f"error_report_{query_based_name}"
-        else:
-            # 正常情况下使用公司名称和股票代码
-            safe_company_name = company_name.replace(" ", "_").replace(".", "")
-            if safe_company_name == "Unknown_Company" or safe_company_name == "Extracted_from_analysis":
-                safe_company_name = user_query.replace(
-                    " ", "_").replace("分析", "").strip()
-                if not safe_company_name:
-                    safe_company_name = "company"
-
-            # 清理股票代码（移除可能的前缀）
-            clean_stock_code = stock_code.replace("sh.", "").replace("sz.", "")
-            safe_file_prefix = f"error_report_{safe_company_name}_{clean_stock_code}"
-
-        report_filename = f"{safe_file_prefix}_{timestamp}.md"
-
-        # 确保reports目录存在
-        reports_dir = os.path.join(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__)))), "reports")
-        os.makedirs(reports_dir, exist_ok=True)
-
-        report_path = os.path.join(reports_dir, report_filename)
-
-        # 将错误报告写入文件
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(error_report)
+        report_path = _save_report(error_report, company_name, stock_code, user_query, prefix="error_report")
 
         logger.info(
             f"{ERROR_ICON} SummaryAgent: Error report saved to {report_path}")
@@ -577,9 +662,9 @@ async def test_summary_agent():
             "stock_code": "603871",
             "company_name": "嘉友国际",
             "fundamental_analysis": "嘉友国际基本面分析：公司主营业务为跨境物流、供应链贸易以及供应链增值服务。财务状况良好，负债率较低，现金流充裕。近年来业绩稳步增长，毛利率保持在行业较高水平。",
-            "technical_analysis": "嘉友国际技术分析：短期内股价处于上升通道，突破了200日均线。RSI指标显示股票尚未达到超买区域。MACD指标呈现多头形态，成交量有所放大，支持价格继续上行。",
+            "technical_analysis": "嘉友国际技术分析：短期内股价处于上升通道，突破了200日均线。成交量有所放大，但仍需更多数据确认。",
             "value_analysis": "嘉友国际估值分析：当前市盈率为15倍，低于行业平均水平。市净率为1.8倍，处于合理区间。与同行业公司相比，嘉友国际的估值较为合理，具有一定的投资价值。",
-            "news_analysis": "嘉友国际新闻分析：近期公司发布了2023年业绩预告，预计净利润同比增长15-25%，超出市场预期。同时，公司宣布与多家国际物流巨头达成战略合作，市场反应积极。分析师普遍上调了目标价，市场情绪偏向乐观。"
+            "news_analysis": "嘉友国际新闻分析：近期公司发布了2023年业绩预告，预计净利润同比增长15-25%。同时，公司宣布与多家国际物流企业达成战略合作，市场反应积极。"
         },
         metadata={}
     )

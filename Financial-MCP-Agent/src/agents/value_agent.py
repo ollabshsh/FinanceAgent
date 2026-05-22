@@ -11,10 +11,13 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, Base
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatResult, ChatGeneration
 from langgraph.prebuilt import create_react_agent
+from langgraph.errors import GraphRecursionError
 import time
 
 from src.utils.state_definition import AgentState
 from src.tools.mcp_client import get_mcp_tools
+from src.agents.collected_analysis import render_value_analysis
+from src.agents.react_utils import build_react_system_prompt, filter_tools_by_name
 from src.utils.logging_config import setup_logger, ERROR_ICON, SUCCESS_ICON, WAIT_ICON
 from src.utils.execution_logger import get_execution_logger
 from dotenv import load_dotenv
@@ -70,6 +73,28 @@ async def value_agent(state: AgentState) -> AgentState:
 
     # 记录 Agent开始时间，用于计算执行时长
     agent_start_time = time.time()
+    selected_tool_names = []
+    max_tool_calls = 7
+    recursion_limit = 18
+
+    if current_data.get("data_collection"):
+        final_output = render_value_analysis(current_data)
+        current_data["value_analysis"] = final_output
+        if not current_data.get("data_quality", {}).get("financial_data_available"):
+            current_data["value_analysis_error"] = "Core valuation inputs are unavailable."
+        current_metadata["value_agent_executed"] = True
+        current_metadata["value_agent_timestamp"] = str(time.time())
+        total_execution_time = time.time() - agent_start_time
+        execution_logger.log_agent_complete(agent_name, {
+            "value_analysis_length": len(final_output),
+            "data_collection_mode": True,
+            "total_execution_time": total_execution_time,
+        }, total_execution_time, True)
+        return {
+            "data": current_data,
+            "messages": current_messages + [{"role": "assistant", "content": "估值分析已基于采集数据完成"}],
+            "metadata": current_metadata
+        }
 
     try:
         # 使用API调用
@@ -113,12 +138,43 @@ async def value_agent(state: AgentState) -> AgentState:
                 f"{SUCCESS_ICON} ValueAgent: Successfully loaded {len(mcp_tools)} tools.")
 
             # 打印可用工具列表，便于调试
-            tool_names = [tool.name for tool in mcp_tools]
-            logger.info(f"Available tools: {tool_names}")
+            all_tool_names = [tool.name for tool in mcp_tools]
+            logger.info(f"All MCP tools: {all_tool_names}")
+
+            allowed_tool_names = {
+                "get_stock_basic_info",
+                "get_historical_k_data",
+                "get_profit_data",
+                "get_growth_data",
+                "get_balance_data",
+                "get_dupont_data",
+                "get_dividend_data",
+                "get_stock_industry",
+            }
+            mcp_tools, selected_tool_names = filter_tools_by_name(
+                mcp_tools, allowed_tool_names, logger, "ValueAgent"
+            )
+            if not mcp_tools:
+                logger.error(
+                    f"{ERROR_ICON} ValueAgent: No allowed MCP tools available.")
+                current_data["value_analysis_error"] = "No allowed MCP tools available."
+                execution_logger.log_agent_complete(agent_name, {
+                    "available_tool_names": all_tool_names,
+                    "allowed_tool_names": sorted(allowed_tool_names),
+                }, time.time() - agent_start_time, False, "No allowed MCP tools available")
+                return {"data": current_data, "messages": current_messages, "metadata": current_metadata}
+
+            logger.info(f"Available tools: {selected_tool_names}")
 
             # 3. 创建ReAct Agent - 只传入LLM和工具
             logger.info(f"{WAIT_ICON} ValueAgent: Creating ReAct agent...")
-            agent = create_react_agent(llm, mcp_tools)
+            agent = create_react_agent(
+                llm,
+                mcp_tools,
+                prompt=build_react_system_prompt(
+                    "ValueAgent", selected_tool_names, max_tool_calls
+                ),
+            )
 
             # 4. 准备输入数据，构建详细的分析请求
             stock_code = current_data.get('stock_code', 'Unknown')
@@ -145,6 +201,15 @@ async def value_agent(state: AgentState) -> AgentState:
 
 请使用可用的工具获取实际数据进行分析，而不是基于假设。如果某些数据无法获取，请尝试使用不同的工具或参数组合，基于可用信息提供尽可能全面的分析。请保持回答简洁，避免冗长的描述性文字"""
 
+            agent_input += f"""
+
+执行约束（优先级高于上文）：
+1. 只能使用这些工具：{selected_tool_names}
+2. 总工具调用次数最多 {max_tool_calls} 次；单个工具失败最多重试 1 次。
+3. 不要使用新闻、宏观或指数成分工具。
+4. 如果 PE/PB/PS、市值或行业均值等估值数据无法由工具直接获得，直接说明“数据不可得”，不要反复换工具尝试。
+5. 达到工具预算后必须停止调用工具并给出最终估值分析。"""
+
             logger.info(f"Agent input: {agent_input}")
 
             # 5. 调用ReAct Agent - 使用正确的messages格式
@@ -157,7 +222,10 @@ async def value_agent(state: AgentState) -> AgentState:
             }
 
             # 调用 Agent执行分析
-            response = await agent.ainvoke(input_data)
+            response = await agent.ainvoke(
+                input_data,
+                config={"recursion_limit": recursion_limit},
+            )
 
             end_time = time.time()
             execution_time = end_time - start_time
@@ -204,7 +272,10 @@ async def value_agent(state: AgentState) -> AgentState:
                 "model": model_name,
                 "temperature": 0.3,
                 "max_tokens": 6000,
-                "api_base": base_url
+                "api_base": base_url,
+                "selected_tools": selected_tool_names,
+                "max_tool_calls": max_tool_calls,
+                "recursion_limit": recursion_limit
             }
             
             execution_logger.log_llm_interaction(
@@ -235,12 +306,36 @@ async def value_agent(state: AgentState) -> AgentState:
                 "value_analysis_length": len(final_output),
                 "analysis_preview": final_output[:500] if len(final_output) > 500 else final_output,
                 "llm_execution_time": execution_time,
-                "total_execution_time": total_execution_time
+                "total_execution_time": total_execution_time,
+                "selected_tools": selected_tool_names,
+                "max_tool_calls": max_tool_calls,
+                "recursion_limit": recursion_limit
             }, total_execution_time, True)
 
             return {
                 "data": current_data,
                 "messages": updated_messages,
+                "metadata": current_metadata
+            }
+
+        except GraphRecursionError as e:
+            logger.error(
+                f"{ERROR_ICON} ValueAgent: ReAct recursion limit reached: {e}", exc_info=True)
+            limit_message = "估值分析达到工具调用上限，分析未完成。"
+            current_data["value_analysis_error"] = "Reached ReAct tool/recursion limit before final answer."
+            current_data["value_analysis"] = limit_message
+            current_metadata["value_agent_error"] = "react_recursion_limit"
+
+            execution_logger.log_agent_complete(agent_name, {
+                "value_analysis": limit_message,
+                "selected_tools": selected_tool_names,
+                "max_tool_calls": max_tool_calls,
+                "recursion_limit": recursion_limit,
+            }, time.time() - agent_start_time, False, "react_recursion_limit")
+
+            return {
+                "data": current_data,
+                "messages": current_messages,
                 "metadata": current_metadata
             }
 

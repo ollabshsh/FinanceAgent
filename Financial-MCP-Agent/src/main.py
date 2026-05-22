@@ -21,6 +21,11 @@ start_node → [fundamental_analyst, technical_analyst, value_analyst] → summa
 import os
 import sys
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 # 设置环境变量来抑制transformers和其他库的冗余输出
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"  # 只显示错误信息
 os.environ["TOKENIZERS_PARALLELISM"] = "false"  # 禁用tokenizer并行化警告
@@ -47,6 +52,7 @@ from src.agents.value_agent import value_agent          # 估值智能体：分�
 from src.agents.technical_agent import technical_agent  # 技术分析智能体：分析价格趋势和技术指标
 from src.agents.fundamental_agent import fundamental_agent  # 基本面智能体：分析财务状况和盈利能力
 from src.agents.news_agent import news_agent            # 新闻分析智能体：分析新闻情感和风险
+from src.agents.data_collection_agent import data_collection_agent
 
 # LangGraph工作流框架导入
 from langgraph.graph import StateGraph, END
@@ -115,6 +121,7 @@ async def main():
         workflow.add_node("start_node", lambda state: state)
 
         # 添加五个核心智能体节点
+        workflow.add_node("data_collector", data_collection_agent)
         workflow.add_node("fundamental_analyst", fundamental_agent)  # 基本面分析智能体
         workflow.add_node("technical_analyst", technical_agent)      # 技术分析智能体
         workflow.add_node("value_analyst", value_agent)             # 估值分析智能体
@@ -125,10 +132,11 @@ async def main():
         workflow.set_entry_point("start_node")
 
         # 添加并行执行边 - 四个分析智能体并行执行
-        workflow.add_edge("start_node", "fundamental_analyst")
-        workflow.add_edge("start_node", "technical_analyst")
-        workflow.add_edge("start_node", "value_analyst")
-        workflow.add_edge("start_node", "news_analyst")
+        workflow.add_edge("start_node", "data_collector")
+        workflow.add_edge("data_collector", "fundamental_analyst")
+        workflow.add_edge("data_collector", "technical_analyst")
+        workflow.add_edge("data_collector", "value_analyst")
+        workflow.add_edge("data_collector", "news_analyst")
 
         # 添加汇聚边 - 所有分析结果汇聚到总结智能体
         # LangGraph确保"summarizer"等待所有直接前驱节点完成
@@ -491,7 +499,7 @@ async def main():
         # 提取并打印最终报告
         if final_state and final_state.get("data") and "final_report" in final_state["data"]:
             print("\n--- 最终分析报告 (Final Analysis Report) ---\n")
-            # print(final_state["data"]["final_report"])
+            print(final_state["data"]["final_report"])
 
             # 显示报告文件路径（如果可用）
             if "report_path" in final_state["data"]:

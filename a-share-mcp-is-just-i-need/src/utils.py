@@ -10,6 +10,8 @@ from contextlib import contextmanager, redirect_stdout
 from typing import List, Optional, Callable, Any
 from .data_source_interface import LoginError, DataSourceError, NoDataFoundError
 
+BAOSTOCK_NOT_LOGGED_IN_CODE = "10001001"
+
 # --- 日志设置 ---
 def setup_logging(level=logging.INFO):
     """配置应用程序的基本日志记录"""
@@ -24,57 +26,159 @@ def setup_logging(level=logging.INFO):
 # 获取此模块的日志记录器实例（可选，但这是好习惯）
 logger = logging.getLogger(__name__)
 
+# --- Baostock 线程安全登录管理器 ---
+class BaostockSessionManager:
+    """
+    线程安全的 Baostock 进程级会话管理器。
+
+    Baostock 使用进程内全局登录态。MCP 场景中多个工具并发调用时，如果每次
+    查询结束都 logout，其他正在执行的查询会看到 "10001001 用户未登录"。
+    因此这里采用常驻登录：首次使用时登录，进程退出时统一登出。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._logged_in = False
+
+    def _call_silently(self, func):
+        f = io.StringIO()
+        try:
+            with redirect_stdout(f):
+                return func()
+        except (OSError, IOError) as e:
+            logger.warning(f"Failed to redirect stdout, trying direct call: {e}")
+            return func()
+
+    def ensure_logged_in(self, force: bool = False):
+        """确保 Baostock 已登录；force=True 时先登出再重登。"""
+        with self._lock:
+            if force and self._logged_in:
+                logger.warning("Forcing Baostock relogin.")
+                self._call_silently(bs.logout)
+                self._logged_in = False
+
+            if not force and self._logged_in:
+                logger.debug("Baostock already logged in, reusing session.")
+                return
+
+            logger.debug("Attempting Baostock login...")
+            lg = self._call_silently(bs.login)
+            logger.debug(f"Login result: code={lg.error_code}, msg={lg.error_msg}")
+
+            if lg.error_code != '0':
+                logger.error(f"Baostock login failed: {lg.error_msg}")
+                raise LoginError(f"Baostock login failed: {lg.error_msg}")
+
+            self._logged_in = True
+            logger.info("Baostock login successful.")
+
+    def close(self):
+        """进程退出时关闭 Baostock 会话。"""
+        with self._lock:
+            if self._logged_in:
+                logger.debug("Attempting Baostock logout...")
+                self._call_silently(bs.logout)
+                self._logged_in = False
+                logger.info("Baostock logout successful.")
+
+
+_session_manager = BaostockSessionManager()
+_baostock_query_lock = threading.RLock()
+
+
 # --- Baostock上下文管理器 ---
 @contextmanager
 def baostock_login_context():
     """
-    上下文管理器，处理Baostock登录和登出，抑制标准输出消息
-    
-    使用 contextlib.redirect_stdout 来抑制输出，这是跨平台兼容的方法
+    上下文管理器，确保 Baostock 登录态并串行化查询。
+
+    不在工具调用结束时登出，避免并发 Agent/工具互相清掉全局登录态。
     """
-    # 使用 StringIO 来捕获输出，避免在 Windows 上使用文件描述符操作
-    f = io.StringIO()
-    
-    try:
-        # 重定向标准输出以抑制登录消息
-        logger.debug("Attempting Baostock login...")
-        with redirect_stdout(f):
-            lg = bs.login()
-        logger.debug(f"Login result: code={lg.error_code}, msg={lg.error_msg}")
-
-        if lg.error_code != '0':
-            # 在抛出异常前记录错误
-            logger.error(f"Baostock login failed: {lg.error_msg}")
-            raise LoginError(f"Baostock login failed: {lg.error_msg}")
-
-        logger.info("Baostock login successful.")
-        
+    with _baostock_query_lock:
+        _session_manager.ensure_logged_in()
         try:
-            yield  # API调用在这里进行
+            yield
         finally:
-            # 重定向标准输出以进行登出
-            logger.debug("Attempting Baostock logout...")
-            with redirect_stdout(f):
-                bs.logout()
-            logger.debug("Logout completed.")
-            logger.info("Baostock logout successful.")
-    except (OSError, IOError) as e:
-        # 如果重定向失败，尝试不使用重定向直接调用（作为后备方案）
-        logger.warning(f"Failed to redirect stdout, trying direct call: {e}")
-        try:
-            lg = bs.login()
-            if lg.error_code != '0':
-                logger.error(f"Baostock login failed: {lg.error_msg}")
-                raise LoginError(f"Baostock login failed: {lg.error_msg}")
-            logger.info("Baostock login successful (direct call).")
-            try:
-                yield
-            finally:
-                bs.logout()
-                logger.info("Baostock logout successful (direct call).")
-        except Exception as inner_e:
-            logger.error(f"Error in direct Baostock call: {inner_e}")
-            raise
+            # Baostock 登录态保留到 MCP 进程退出时统一清理。
+            pass
+
+
+def initialize_baostock_session():
+    """在 MCP 服务启动时预热 Baostock 登录态。"""
+    _session_manager.ensure_logged_in()
+
+
+def close_baostock_session():
+    """在 MCP 服务退出时关闭 Baostock 登录态。"""
+    _session_manager.close()
+
+
+def is_baostock_not_logged_in(rs: Any) -> bool:
+    """判断 Baostock 返回对象是否表示登录态丢失。"""
+    return getattr(rs, "error_code", None) == BAOSTOCK_NOT_LOGGED_IN_CODE
+
+
+def _raise_baostock_error(rs: Any, data_type_name: str):
+    """将 Baostock 非成功响应转换为稳定的业务异常。"""
+    error_code = getattr(rs, "error_code", "")
+    error_msg = getattr(rs, "error_msg", "")
+
+    if is_baostock_not_logged_in(rs):
+        raise LoginError("Baostock session unavailable after relogin")
+
+    logger.error(
+        f"Baostock API error ({data_type_name}): {error_msg} (code: {error_code})")
+
+    if "no record found" in error_msg.lower() or error_code == '10002':
+        raise NoDataFoundError(
+            f"No {data_type_name} data found for the specified criteria. Baostock msg: {error_msg}")
+
+    raise DataSourceError(
+        f"Baostock API error fetching {data_type_name} data: {error_msg} (code: {error_code})")
+
+
+def execute_baostock_query_to_df(
+    bs_query_func: Callable,
+    data_type_name: str,
+    *args,
+    **kwargs
+) -> pd.DataFrame:
+    """
+    串行执行 Baostock 查询并在同一把锁内完整消费结果集。
+
+    Baostock 的登录态和 ResultData 都依赖进程内全局状态，因此必须把
+    login/query/retry/rs.next()/DataFrame 构造放在同一个临界区内。
+    """
+    with _baostock_query_lock:
+        _session_manager.ensure_logged_in()
+        rs = bs_query_func(*args, **kwargs)
+
+        if is_baostock_not_logged_in(rs):
+            logger.warning(
+                "Baostock session expired during query; relogging and retrying once.")
+            _session_manager.ensure_logged_in(force=True)
+            rs = bs_query_func(*args, **kwargs)
+
+            if is_baostock_not_logged_in(rs):
+                logger.error("Baostock session unavailable after relogin.")
+                raise LoginError("Baostock session unavailable after relogin")
+
+        if rs.error_code != '0':
+            _raise_baostock_error(rs, data_type_name)
+
+        data_list = []
+        while rs.next():
+            data_list.append(rs.get_row_data())
+
+        if not data_list:
+            logger.warning(
+                f"No {data_type_name} data found for the specified criteria (empty result set).")
+            raise NoDataFoundError(
+                f"No {data_type_name} data found for the specified criteria (empty result set).")
+
+        result_df = pd.DataFrame(data_list, columns=rs.fields)
+        logger.info(f"Retrieved {len(result_df)} {data_type_name} records.")
+        return result_df
 
 # --- 通用数据获取函数 ---
 
@@ -109,43 +213,17 @@ def fetch_financial_data(
         f"Fetching {data_type_name} data for {code}, year={year}, quarter={quarter}")
     
     try:
-        # 使用登录上下文管理器确保API连接正常
-        with baostock_login_context():
-            # 调用传入的Baostock查询函数，所有财务数据函数都使用相同的参数格式
-            rs = bs_query_func(code=code, year=year, quarter=quarter, **kwargs)
-
-            # 检查API返回的错误码，'0'表示成功
-            if rs.error_code != '0':
-                logger.error(
-                    f"Baostock API error ({data_type_name}) for {code}: {rs.error_msg} (code: {rs.error_code})")
-                
-                # 区分"无数据"和"API错误"两种情况
-                if "no record found" in rs.error_msg.lower() or rs.error_code == '10002':
-                    # 10002是常见的无数据错误码
-                    raise NoDataFoundError(
-                        f"No {data_type_name} data found for {code}, {year}Q{quarter}. Baostock msg: {rs.error_msg}")
-                else:
-                    # 其他API错误
-                    raise DataSourceError(
-                        f"Baostock API error fetching {data_type_name} data: {rs.error_msg} (code: {rs.error_code})")
-
-            # 遍历结果集，收集所有数据行
-            data_list = []
-            while rs.next():  # rs.next()返回True表示还有数据
-                data_list.append(rs.get_row_data())  # 获取当前行的数据
-
-            # 检查是否为空结果集
-            if not data_list:
-                logger.warning(
-                    f"No {data_type_name} data found for {code}, {year}Q{quarter} (empty result set from Baostock).")
-                raise NoDataFoundError(
-                    f"No {data_type_name} data found for {code}, {year}Q{quarter} (empty result set).")
-
-            # 将数据转换为pandas DataFrame，使用rs.fields作为列名
-            result_df = pd.DataFrame(data_list, columns=rs.fields)
-            logger.info(
-                f"Retrieved {len(result_df)} {data_type_name} records for {code}, {year}Q{quarter}.")
-            return result_df
+        result_df = execute_baostock_query_to_df(
+            bs_query_func,
+            data_type_name,
+            code=code,
+            year=year,
+            quarter=quarter,
+            **kwargs
+        )
+        logger.info(
+            f"Retrieved {len(result_df)} {data_type_name} records for {code}, {year}Q{quarter}.")
+        return result_df
 
     except (LoginError, NoDataFoundError, DataSourceError, ValueError) as e:
         # 已知异常直接重新抛出，不做额外处理
@@ -187,43 +265,15 @@ def fetch_index_constituent_data(
         f"Fetching {index_name} constituents for date={date or 'latest'}")
     
     try:
-        # 使用登录上下文管理器确保API连接正常
-        with baostock_login_context():
-            # date参数是可选的，如果不提供则默认获取最新数据
-            rs = bs_query_func(date=date, **kwargs)
-
-            # 检查API返回的错误码，'0'表示成功
-            if rs.error_code != '0':
-                logger.error(
-                    f"Baostock API error ({index_name} Constituents) for date {date}: {rs.error_msg} (code: {rs.error_code})")
-                
-                # 区分"无数据"和"API错误"两种情况
-                if "no record found" in rs.error_msg.lower() or rs.error_code == '10002':
-                    # 10002是常见的无数据错误码
-                    raise NoDataFoundError(
-                        f"No {index_name} constituent data found for date {date}. Baostock msg: {rs.error_msg}")
-                else:
-                    # 其他API错误
-                    raise DataSourceError(
-                        f"Baostock API error fetching {index_name} constituents: {rs.error_msg} (code: {rs.error_code})")
-
-            # 遍历结果集，收集所有成分股数据行
-            data_list = []
-            while rs.next():  # rs.next()返回True表示还有数据
-                data_list.append(rs.get_row_data())  # 获取当前行的数据
-
-            # 检查是否为空结果集
-            if not data_list:
-                logger.warning(
-                    f"No {index_name} constituent data found for date {date} (empty result set).")
-                raise NoDataFoundError(
-                    f"No {index_name} constituent data found for date {date} (empty result set).")
-
-            # 将数据转换为pandas DataFrame，使用rs.fields作为列名
-            result_df = pd.DataFrame(data_list, columns=rs.fields)
-            logger.info(
-                f"Retrieved {len(result_df)} {index_name} constituents for date {date or 'latest'}.")
-            return result_df
+        result_df = execute_baostock_query_to_df(
+            bs_query_func,
+            f"{index_name} Constituents",
+            date=date,
+            **kwargs
+        )
+        logger.info(
+            f"Retrieved {len(result_df)} {index_name} constituents for date {date or 'latest'}.")
+        return result_df
 
     except (LoginError, NoDataFoundError, DataSourceError, ValueError) as e:
         # 已知异常直接重新抛出，不做额外处理
@@ -269,44 +319,16 @@ def fetch_macro_data(
     logger.info(f"Fetching {data_type_name} data {date_range_log}{kwargs_log}")
     
     try:
-        # 使用登录上下文管理器确保API连接正常
-        with baostock_login_context():
-            # 调用传入的Baostock查询函数，传递时间范围和额外参数
-            rs = bs_query_func(start_date=start_date,
-                               end_date=end_date, **kwargs)
-
-            # 检查API返回的错误码，'0'表示成功
-            if rs.error_code != '0':
-                logger.error(
-                    f"Baostock API error ({data_type_name}): {rs.error_msg} (code: {rs.error_code})")
-                
-                # 区分"无数据"和"API错误"两种情况
-                if "no record found" in rs.error_msg.lower() or rs.error_code == '10002':
-                    # 10002是常见的无数据错误码
-                    raise NoDataFoundError(
-                        f"No {data_type_name} data found for the specified criteria. Baostock msg: {rs.error_msg}")
-                else:
-                    # 其他API错误
-                    raise DataSourceError(
-                        f"Baostock API error fetching {data_type_name} data: {rs.error_msg} (code: {rs.error_code})")
-
-            # 遍历结果集，收集所有宏观经济数据行
-            data_list = []
-            while rs.next():  # rs.next()返回True表示还有数据
-                data_list.append(rs.get_row_data())  # 获取当前行的数据
-
-            # 检查是否为空结果集
-            if not data_list:
-                logger.warning(
-                    f"No {data_type_name} data found for the specified criteria (empty result set).")
-                raise NoDataFoundError(
-                    f"No {data_type_name} data found for the specified criteria (empty result set).")
-
-            # 将数据转换为pandas DataFrame，使用rs.fields作为列名
-            result_df = pd.DataFrame(data_list, columns=rs.fields)
-            logger.info(
-                f"Retrieved {len(result_df)} {data_type_name} records.")
-            return result_df
+        result_df = execute_baostock_query_to_df(
+            bs_query_func,
+            data_type_name,
+            start_date=start_date,
+            end_date=end_date,
+            **kwargs
+        )
+        logger.info(
+            f"Retrieved {len(result_df)} {data_type_name} records.")
+        return result_df
 
     except (LoginError, NoDataFoundError, DataSourceError, ValueError) as e:
         # 已知异常直接重新抛出，不做额外处理
@@ -347,43 +369,14 @@ def fetch_generic_data(
     logger.info(f"Fetching {data_type_name} data{kwargs_log}")
     
     try:
-        # 使用登录上下文管理器确保API连接正常
-        with baostock_login_context():
-            # 调用传入的Baostock查询函数
-            rs = bs_query_func(**kwargs)
-
-            # 检查API返回的错误码，'0'表示成功
-            if rs.error_code != '0':
-                logger.error(
-                    f"Baostock API error ({data_type_name}): {rs.error_msg} (code: {rs.error_code})")
-                
-                # 区分"无数据"和"API错误"两种情况
-                if "no record found" in rs.error_msg.lower() or rs.error_code == '10002':
-                    # 10002是常见的无数据错误码
-                    raise NoDataFoundError(
-                        f"No {data_type_name} data found for the specified criteria. Baostock msg: {rs.error_msg}")
-                else:
-                    # 其他API错误
-                    raise DataSourceError(
-                        f"Baostock API error fetching {data_type_name} data: {rs.error_msg} (code: {rs.error_code})")
-
-            # 遍历结果集，收集所有数据行
-            data_list = []
-            while rs.next():  # rs.next()返回True表示还有数据
-                data_list.append(rs.get_row_data())  # 获取当前行的数据
-
-            # 检查是否为空结果集
-            if not data_list:
-                logger.warning(
-                    f"No {data_type_name} data found for the specified criteria (empty result set).")
-                raise NoDataFoundError(
-                    f"No {data_type_name} data found for the specified criteria (empty result set).")
-
-            # 将数据转换为pandas DataFrame，使用rs.fields作为列名
-            result_df = pd.DataFrame(data_list, columns=rs.fields)
-            logger.info(
-                f"Retrieved {len(result_df)} {data_type_name} records.")
-            return result_df
+        result_df = execute_baostock_query_to_df(
+            bs_query_func,
+            data_type_name,
+            **kwargs
+        )
+        logger.info(
+            f"Retrieved {len(result_df)} {data_type_name} records.")
+        return result_df
 
     except (LoginError, NoDataFoundError, DataSourceError, ValueError) as e:
         # 已知异常直接重新抛出，不做额外处理

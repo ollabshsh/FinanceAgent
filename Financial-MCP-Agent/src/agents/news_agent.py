@@ -11,10 +11,13 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, Base
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatResult, ChatGeneration
 from langgraph.prebuilt import create_react_agent
+from langgraph.errors import GraphRecursionError
 import time
 
 from src.utils.state_definition import AgentState
 from src.tools.mcp_client import get_mcp_tools
+from src.agents.collected_analysis import render_news_analysis
+from src.agents.react_utils import build_react_system_prompt, filter_tools_by_name, force_crawl_news_top_k
 from src.utils.logging_config import setup_logger, ERROR_ICON, SUCCESS_ICON, WAIT_ICON
 from src.utils.execution_logger import get_execution_logger
 from dotenv import load_dotenv
@@ -70,6 +73,28 @@ async def news_agent(state: AgentState) -> AgentState:
 
     # 记录 Agent开始时间，用于计算执行时长
     agent_start_time = time.time()
+    selected_tool_names = []
+    max_tool_calls = 1
+    recursion_limit = 6
+
+    if current_data.get("data_collection"):
+        final_output = render_news_analysis(current_data)
+        current_data["news_analysis"] = final_output
+        if current_data.get("data_quality", {}).get("stale_news"):
+            current_data["news_analysis_error"] = "News data is stale or has no verifiable recent date."
+        current_metadata["news_agent_executed"] = True
+        current_metadata["news_agent_timestamp"] = str(time.time())
+        total_execution_time = time.time() - agent_start_time
+        execution_logger.log_agent_complete(agent_name, {
+            "news_analysis_length": len(final_output),
+            "data_collection_mode": True,
+            "total_execution_time": total_execution_time,
+        }, total_execution_time, True)
+        return {
+            "data": current_data,
+            "messages": current_messages + [{"role": "assistant", "content": "新闻分析已基于采集数据完成"}],
+            "metadata": current_metadata
+        }
 
     try:
         # 使用API调用
@@ -113,13 +138,36 @@ async def news_agent(state: AgentState) -> AgentState:
                 f"{SUCCESS_ICON} NewsAgent: Successfully loaded {len(mcp_tools)} tools.")
 
             # 打印可用工具列表，便于调试
-            tool_names = [tool.name for tool in mcp_tools]
-            logger.info(f"Available tools: {tool_names}")
+            all_tool_names = [tool.name for tool in mcp_tools]
+            logger.info(f"All MCP tools: {all_tool_names}")
+
+            allowed_tool_names = {"crawl_news"}
+            mcp_tools, selected_tool_names = filter_tools_by_name(
+                mcp_tools, allowed_tool_names, logger, "NewsAgent"
+            )
+            if not mcp_tools:
+                logger.error(
+                    f"{ERROR_ICON} NewsAgent: No allowed MCP tools available.")
+                current_data["news_analysis_error"] = "No allowed MCP tools available."
+                execution_logger.log_agent_complete(agent_name, {
+                    "available_tool_names": all_tool_names,
+                    "allowed_tool_names": sorted(allowed_tool_names),
+                }, time.time() - agent_start_time, False, "No allowed MCP tools available")
+                return {"data": current_data, "messages": current_messages, "metadata": current_metadata}
+
+            mcp_tools = [force_crawl_news_top_k(mcp_tools[0], top_k=5)]
+            logger.info(f"Available tools: {selected_tool_names}")
 
             # 3. 创建ReAct Agent - 只传入LLM和工具
             logger.info(
                 f"{WAIT_ICON} NewsAgent: Creating ReAct agent...")
-            agent = create_react_agent(llm, mcp_tools)
+            agent = create_react_agent(
+                llm,
+                mcp_tools,
+                prompt=build_react_system_prompt(
+                    "NewsAgent", selected_tool_names, max_tool_calls
+                ),
+            )
 
             # 4. 准备输入数据，构建详细的新闻分析请求
             stock_code = current_data.get('stock_code', 'Unknown')
@@ -143,6 +191,14 @@ async def news_agent(state: AgentState) -> AgentState:
 
 请使用可用的工具获取实际新闻数据进行分析，确保情感分析和风险评估的准确性。如果某些新闻无法获取，请基于可用信息提供尽可能全面的分析。"""
 
+            agent_input += f"""
+
+执行约束（优先级高于上文）：
+1. 只能使用 crawl_news 工具，且只能调用 1 次，参数 top_k 必须为 5。
+2. 不要使用任何行情、财务、宏观或行业工具。
+3. 如果返回新闻不足 5 条或部分字段缺失，直接基于已有新闻完成情感、风险和影响分析。
+4. 调用 crawl_news 后必须停止调用工具并给出最终新闻分析。"""
+
             logger.info(f"Agent input: {agent_input}")
 
             # 5. 调用ReAct Agent - 使用正确的messages格式
@@ -156,7 +212,10 @@ async def news_agent(state: AgentState) -> AgentState:
             }
 
             # 调用 Agent执行分析
-            response = await agent.ainvoke(input_data)
+            response = await agent.ainvoke(
+                input_data,
+                config={"recursion_limit": recursion_limit},
+            )
 
             end_time = time.time()
             execution_time = end_time - start_time
@@ -199,7 +258,10 @@ async def news_agent(state: AgentState) -> AgentState:
                 "model": model_name,
                 "temperature": 0.3,
                 "max_tokens": 6000,
-                "api_base": base_url
+                "api_base": base_url,
+                "selected_tools": selected_tool_names,
+                "max_tool_calls": max_tool_calls,
+                "recursion_limit": recursion_limit
             }
             
             execution_logger.log_llm_interaction(
@@ -230,12 +292,36 @@ async def news_agent(state: AgentState) -> AgentState:
                 "news_analysis_length": len(final_output),
                 "analysis_preview": final_output[:500] if len(final_output) > 500 else final_output,
                 "llm_execution_time": execution_time,
-                "total_execution_time": total_execution_time
+                "total_execution_time": total_execution_time,
+                "selected_tools": selected_tool_names,
+                "max_tool_calls": max_tool_calls,
+                "recursion_limit": recursion_limit
             }, total_execution_time, True)
 
             return {
                 "data": current_data,
                 "messages": updated_messages,
+                "metadata": current_metadata
+            }
+
+        except GraphRecursionError as e:
+            logger.error(
+                f"{ERROR_ICON} NewsAgent: ReAct recursion limit reached: {e}", exc_info=True)
+            limit_message = "新闻分析达到工具调用上限，分析未完成。"
+            current_data["news_analysis_error"] = "Reached ReAct tool/recursion limit before final answer."
+            current_data["news_analysis"] = limit_message
+            current_metadata["news_agent_error"] = "react_recursion_limit"
+
+            execution_logger.log_agent_complete(agent_name, {
+                "news_analysis": limit_message,
+                "selected_tools": selected_tool_names,
+                "max_tool_calls": max_tool_calls,
+                "recursion_limit": recursion_limit,
+            }, time.time() - agent_start_time, False, "react_recursion_limit")
+
+            return {
+                "data": current_data,
+                "messages": current_messages,
                 "metadata": current_metadata
             }
 

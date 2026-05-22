@@ -12,6 +12,25 @@ logger = logging.getLogger(__name__)
 MAX_MARKDOWN_ROWS = 250
 
 
+def _escape_markdown_cell(value) -> str:
+    """Return a compact Markdown-safe cell value without requiring tabulate."""
+    if pd.isna(value):
+        return ""
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    return " ".join(text.split())
+
+
+def _format_markdown_table_without_tabulate(df: pd.DataFrame) -> str:
+    """Format a DataFrame as a basic GitHub-style Markdown table."""
+    columns = [str(column) for column in df.columns]
+    header = "| " + " | ".join(_escape_markdown_cell(column) for column in columns) + " |"
+    separator = "| " + " | ".join("---" for _ in columns) + " |"
+    rows = []
+    for _, row in df.iterrows():
+        rows.append("| " + " | ".join(_escape_markdown_cell(row[column]) for column in df.columns) + " |")
+    return "\n".join([header, separator, *rows])
+
+
 def format_df_to_markdown(df: pd.DataFrame, max_rows: int = None) -> str:
     """Formats a Pandas DataFrame to a Markdown string with row truncation.
 
@@ -50,9 +69,9 @@ def format_df_to_markdown(df: pd.DataFrame, max_rows: int = None) -> str:
     try:
         markdown_table = df_display.to_markdown(index=False)
     except Exception as e:
-        logger.error(
-            f"Error converting DataFrame to Markdown: {e}", exc_info=True)
-        return "Error: Could not format data into Markdown table."
+        logger.warning(
+            "DataFrame.to_markdown failed; falling back to internal formatter: %s", e)
+        markdown_table = _format_markdown_table_without_tabulate(df_display)
 
     if truncated:
         # Note: 'truncated' is now only True if rows were truncated

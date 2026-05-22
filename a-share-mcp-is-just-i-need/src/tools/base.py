@@ -31,22 +31,23 @@ def safe_data_source_call(
         Markdown格式的结果字符串或错误消息
     """
     try:
+        logger.info(f"Tool '{tool_name}' invoking data source with args: {kwargs}")
         # 调用数据源方法
         df = data_source_method(**kwargs)
         logger.info(f"Successfully retrieved {data_type_name} data.")
         return format_df_to_markdown(df)
         
     except NoDataFoundError as e:
-        logger.warning(f"NoDataFoundError: {e}")
+        logger.warning(f"Tool '{tool_name}' NoDataFoundError: {e}")
         return f"Error: {e}"
     except LoginError as e:
-        logger.error(f"LoginError: {e}")
+        logger.error(f"Tool '{tool_name}' LoginError: {e}")
         return f"Error: Could not connect to data source. {e}"
     except DataSourceError as e:
-        logger.error(f"DataSourceError: {e}")
+        logger.error(f"Tool '{tool_name}' DataSourceError: {e}")
         return f"Error: An error occurred while fetching data. {e}"
     except ValueError as e:
-        logger.warning(f"ValueError: {e}")
+        logger.warning(f"Tool '{tool_name}' ValueError: {e}")
         return f"Error: Invalid input parameter. {e}"
     except Exception as e:
         logger.exception(f"Unexpected Exception processing {tool_name}: {e}")
@@ -87,6 +88,8 @@ def call_financial_data_tool(
             return f"Error: Invalid quarter '{quarter}'. Must be between 1 and 4."
 
         # 调用已实例化的active_data_source上的相应方法
+        logger.info(
+            f"Tool '{tool_name}' invoking data source with code={code}, year={year}, quarter={quarter}")
         df = data_source_method(code=code, year=year, quarter=quarter)
         logger.info(
             f"Successfully retrieved {data_type_name} data for {code}, {year}Q{quarter}.")
@@ -94,16 +97,16 @@ def call_financial_data_tool(
         return format_df_to_markdown(df)
 
     except NoDataFoundError as e:
-        logger.warning(f"NoDataFoundError for {code}, {year}Q{quarter}: {e}")
+        logger.warning(f"Tool '{tool_name}' NoDataFoundError for {code}, {year}Q{quarter}: {e}")
         return f"Error: {e}"
     except LoginError as e:
-        logger.error(f"LoginError for {code}: {e}")
+        logger.error(f"Tool '{tool_name}' LoginError for {code}: {e}")
         return f"Error: Could not connect to data source. {e}"
     except DataSourceError as e:
-        logger.error(f"DataSourceError for {code}: {e}")
+        logger.error(f"Tool '{tool_name}' DataSourceError for {code}: {e}")
         return f"Error: An error occurred while fetching data. {e}"
     except ValueError as e:
-        logger.warning(f"ValueError processing request for {code}: {e}")
+        logger.warning(f"Tool '{tool_name}' ValueError processing request for {code}: {e}")
         return f"Error: Invalid input parameter. {e}"
     except Exception as e:
         logger.exception(
